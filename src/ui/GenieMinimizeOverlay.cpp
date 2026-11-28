@@ -12,7 +12,7 @@ constexpr int kMaxCaptureSide = 480;
 constexpr float kSurfaceScale = 0.68f;
 constexpr int kMaxSurfaceW = 1280;
 constexpr int kMaxSurfaceH = 900;
-constexpr int kGenieSlices = 28;
+constexpr int kGenieSlices = 128;
 
 float SmoothStep(float x) {
     const float t = mathx::Clamp(x, 0.0f, 1.0f);
@@ -364,7 +364,7 @@ void GenieMinimizeOverlay::StartAnimation(const IconBitmap& bmp, const RECT& src
     }
 
     m_active = true;
-    m_durationSec = 0.30f;
+    m_durationSec = 0.40f;
     m_frameCount = 0;
     m_frameMsAccum = 0.0;
 
@@ -422,16 +422,21 @@ void GenieMinimizeOverlay::RenderFrame(float t) {
     const D2D1_SIZE_F bmpSz = m_frameGpuBmp->GetSize();
 
     m_host->Draw(m_surface, m_surfW, m_surfH, [&](ID2D1DeviceContext* ctx) {
-        // 关键性能优化：使用 ALIASED + LINEAR，每帧 28 个条带 GPU 耗时 < 0.8ms！
-        ctx->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+        // 用户实测反馈：28 个条带在 2560×1440 大窗口上肉眼可见——每条宽约 90px
+        // 的阶梯 + 每条亮度不同，整幅画看起来像被切成很多小长条。
+        // 修法：条带 28 -> 128（每条台阶约 20px，漏斗边缘接近连续曲线），
+        // 条带间重叠 0.6 -> 2.0px 盖住接缝，抗锯齿 ALIASED -> PER_PRIMITIVE，
+        // 取消每条带 10% 的逐条压暗（那是条带分界最明显的来源），只留整体淡出。
+        // 128 条 DrawBitmap 仍是纯 GPU 矩形贴图，实测 RenderFrame 应仍在几毫秒内；
+        // 若 LastAvgFrameMs 明显上涨，再回调到 64 条。
+        ctx->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
         for (int i = 0; i < kGenieSlices; ++i) {
             const float u0 = static_cast<float>(i) / static_cast<float>(kGenieSlices);
             const float u1 = static_cast<float>(i + 1) / static_cast<float>(kGenieSlices);
-            const float um = (u0 + u1) * 0.5f;
 
             const float y0 = topY + curH * u0;
-            const float y1 = topY + curH * u1 + 0.6f;
+            const float y1 = topY + curH * u1 + 2.0f;
 
             const float funnelSpan = std::max(1.0f, dstY - srcT);
             const float normY = mathx::Clamp((y0 - srcT) / funnelSpan, 0.0f, 1.0f);
@@ -444,11 +449,9 @@ void GenieMinimizeOverlay::RenderFrame(float t) {
             const float sliceR = mathx::Lerp(srcR, rightFunnel, funnelPhase);
             if (sliceR - sliceL < 0.6f) continue;
 
-            // 轻微纵深压暗尾部，呈现丝绸折叠立体感
-            const float sliceOpacity = fadeAlpha * (1.0f - 0.10f * um * funnelPhase);
             const D2D1_RECT_F dstRc = D2D1::RectF(sliceL, y0, sliceR, y1);
             const D2D1_RECT_F srcRc = D2D1::RectF(0.0f, bmpSz.height * u0, bmpSz.width, bmpSz.height * u1);
-            ctx->DrawBitmap(m_frameGpuBmp.get(), &dstRc, sliceOpacity, D2D1_INTERPOLATION_MODE_LINEAR,
+            ctx->DrawBitmap(m_frameGpuBmp.get(), &dstRc, fadeAlpha, D2D1_INTERPOLATION_MODE_LINEAR,
                             &srcRc);
         }
     });
