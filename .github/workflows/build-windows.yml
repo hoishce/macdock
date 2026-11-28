@@ -1,0 +1,40 @@
+name: Build MacDock (Windows)
+
+# 云端编译：每次 push / PR 到 main 时在 windows-latest 上用 MSVC + CMake + Ninja
+# 编 Release，产物 MacDock.exe 作为 Actions artifact 上传。
+# 不下载任何 v3.4.3 的 zip/exe，不用任何 secret。
+# 本地编译见 BUILD.md（.\build.ps1）。
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Configure (CMake + Ninja, Release)
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build --config Release
+
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Upload MacDock.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: MacDock-patched
+          path: build/MacDock.exe
+          if-no-files-found: error
