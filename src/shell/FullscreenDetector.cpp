@@ -60,6 +60,61 @@ BOOL CALLBACK CheckOcclusionProc(HWND hwnd, LPARAM lParam) {
 
 }  // namespace
 
+struct MaximizedQuery {
+    DWORD selfPid = 0;
+    HMONITOR monitor = nullptr;
+    RECT monitorRect{};
+    bool found = false;
+};
+
+BOOL CALLBACK CheckMaximizedProc(HWND hwnd, LPARAM lParam) {
+    auto* q = reinterpret_cast<MaximizedQuery*>(lParam);
+    if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) return TRUE;
+
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid == 0 || pid == q->selfPid) return TRUE;
+
+    const LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    if ((ex & WS_EX_TOOLWINDOW) != 0 && (ex & WS_EX_APPWINDOW) == 0) return TRUE;
+
+    DWORD cloaked = 0;
+    if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0) {
+        return TRUE;
+    }
+
+    if (IsDesktopOrShellClass(hwnd)) return TRUE;
+    if (MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) != q->monitor) return TRUE;
+
+    RECT rc{};
+    if (!GetVisualWindowRect(hwnd, rc)) return TRUE;
+    if (rc.right <= rc.left || rc.bottom <= rc.top) return TRUE;
+
+    // IsZoomed 是主力：带顶栏预留的最大化窗口不盖满整屏，Detect() 第 2 步
+    // 的 coversMonitor 认不出来，但 IsZoomed 能认。覆盖整屏是兜底，
+    // 覆盖无边框最大化/全屏这类没有 WS_MAXIMIZE 样式的窗口。
+    const bool coversMonitor = rc.left <= q->monitorRect.left && rc.top <= q->monitorRect.top &&
+                               rc.right >= q->monitorRect.right && rc.bottom >= q->monitorRect.bottom;
+    if (IsZoomed(hwnd) || coversMonitor) {
+        q->found = true;
+        return FALSE;  // 找到一个就够，提前结束枚举
+    }
+    return TRUE;
+}
+
+bool FullscreenDetector::HasMaximizedWindow(HMONITOR monitor) {
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(monitor, &mi)) return false;
+
+    MaximizedQuery q;
+    q.selfPid = GetCurrentProcessId();
+    q.monitor = monitor;
+    q.monitorRect = mi.rcMonitor;
+    EnumWindows(&CheckMaximizedProc, reinterpret_cast<LPARAM>(&q));
+    return q.found;
+}
+
 OcclusionState FullscreenDetector::Detect(HMONITOR monitor, const RECT& dockScreenRectPx) {
     OcclusionState res{};
 

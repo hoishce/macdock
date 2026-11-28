@@ -22,7 +22,14 @@
 | `src/dock/DockWindow.cpp` | 两条恢复路径接反向漏斗（最小化槽位点击、运行中图标点击）；全局右键菜单新增三项手机镜像；析构时 `StopMirrors()` 清理子进程；`followMouseMonitor` / `menuBarReserveTop` 的配套逻辑不变，见第 3 节；**卡顿修复（见第 9 节）**：`Step()` 第二遍 `DockLayout::Compute` 只在 `shiftX` 真变时重算；`HandleDeviceLost()` 调 `m_genie.InvalidateGpuResources()` |
 | `src/app/Config.h` | 默认值改动：`followMouseMonitor` false → **true**，`menuBarReserveTop` false → **true**；新增镜像配置 `androidMirrorExePath`、`iPhoneMirrorExePath`、`androidMirrorTcpIp`、`iPhoneMirrorServerName`（默认 `L"MacDock"`） |
 | `src/app/Config.cpp` | 四个镜像字段的读/写（路径与 IP 只在非空时写；服务器名始终写，空值回落 `MacDock`） |
-| `src/ui/MenuBarWindow.cpp` | `Configure()`：换显示器时先 `UnregisterTopAppBar()` 释放旧显示器的 28px 工作区预留，再在新显示器上重注册 |
+| `src/ui/MenuBarWindow.cpp` | `Configure()`：换显示器时先 `UnregisterTopAppBar()` 释放旧显示器的 28px 工作区预留，再在新显示器上重注册；**§13**：新增 `SetMaximized(bool)` + `m_maximized`，顶栏玻璃着色按最大化状态切换（纯桌面 0.05 / 有最大化 0.28/0.36），`Configure()`/`ApplyTheme()` 都走该成员 |
+| `src/render/GlassSurfaceWindow.cpp` | **§13**：`RebuildBackdropBrush()` 全屏窗口路径的 tint 钳制下限 0.12 → 0.05，否则顶栏纯桌面态要的 0.05 会被钳回 0.12，透明出不来 |
+| `src/shell/FullscreenDetector.h/.cpp` | **§13**：新增 `HasMaximizedWindow(monitor)`（IsZoomed 或盖满整屏；跳过最小化/cloaked/工具窗口/桌面/任务栏/MacDock 自身），Dock 一直隐藏与顶栏透明切换共用 |
+| `src/dock/DockWindow.h` | **§13**：新增 `m_menuBarMaximized`（上一次节拍的最大化状态，顶栏切换只在变化时触发） |
+| `src/dock/DockWindow.cpp` | **§13**：`CheckOcclusion()` 每 260ms 算最大化状态并推给顶栏；`wantHide` 增加 `dockAutoHide && maximized`；`ApplyLiveConfig()` 的 `hideChanged` 增加 `dockAutoHide`；全局菜单新增“Dock 一直隐藏”项；贴底唤出在 `dockAutoHide` 开时不再被 `m_fullscreenActive` 挡住 |
+| `src/app/Config.h/.cpp` | **§13**：新增 `dockAutoHide`（默认 false）的读/写 |
+| `src/ui/SettingsWindow.cpp` | **§13**：设置 → 程序坞与美化新增开关“Dock 一直隐藏（仅桌面时显示，鼠标移到屏幕底部再出现）”（`kCtrlDockAutoHide = 343`） |
+| `src/ui/GenieMinimizeOverlay.h/.cpp` | **§13**：时长 0.90s → **0.50s**；`RenderFrame` 两阶段时序重写（先收窄到 1/4 宽、后滑动，顶部 t<0.55 不动）；新增 `IsBlankSnapshot()` 空白快照检查（新鲜缓存/现采/陈旧缓存/恢复四处）；`CaptureHwndFast` 极速路径放宽为 Z 序无遮挡检查（前台窗口，或其上无相交窗口） |
 | `src/shell/MirrorLauncher.h`（新增） | 镜像最小集成设计：只调起现成开源引擎子进程，不实现任何 AirPlay/ADB 协议；引擎查找顺序与返回值约定 |
 | `src/shell/MirrorLauncher.cpp`（新增） | scrcpy / uxplay 的查找、启动（`CreateProcessW`）、进程跟踪、`StopMirrors()` 清理 |
 | `src/shell/SystemAudio.h` | 五个电源函数 `void` → `bool`（失败时记日志，见第 5 节） |
@@ -490,3 +497,185 @@ Dock 右侧电源菜单与顶栏苹果菜单走的是**同一套** `SystemAudio`
 
 1. 最小化一个最大化窗口：是不是整张连续变形、顶部全宽、底部约 1/4 宽、约 1 秒吸完？
 2. 打开（恢复）时窗口边缘还有没有色块？有的话拍一张，说明是哪个边（上/下/左/右/圆角）。
+
+---
+
+## 13. Dock 一直隐藏 + 顶栏透明/吸附 + 漏斗对齐 v3.4.8 与“有时不走漏斗”修复（2026-11-28 用户确认）
+
+用户用的是最新版 Actions #3（220 层、0.90s），录屏 3.8 秒（1920×1080@30fps）
+显示：资源管理器窗口最小化时漏斗呈**白色空三角**往 Dock 扎，看不到窗口内容；
+且有时最小化完全不走漏斗、直接消失。另确认三点：①要一个一直隐藏开关，
+和 Windows 一样鼠标移到底部再出现，桌面状态显示、放大窗口时隐藏；
+②顶栏无最大化时应透明、有最大化时吸附着色；③漏斗按官网动画来，0.90s 太慢。
+
+### 13.1 Dock 一直隐藏开关（新增功能，v3.2 里没有）
+
+**原因**：v3.2 只有两种隐藏——全屏隐藏（`hideOnFullscreen`，默认开）
+与遮挡智能隐藏（`smartHide`，默认关）。“平时一直藏着、鼠标贴底才出来”
+这种 Windows 任务栏式的常驻自动隐藏，v3.2 里没有这个功能和开关，
+不是之前被删掉的（diff 可证：隐藏相关代码一行没动过）。
+
+**修法**：
+
+- 配置：新增 `dockAutoHide`（`Config.h/.cpp`，默认 **false**），
+  设置 → 程序坞与美化 → “Dock 一直隐藏（仅桌面时显示，鼠标移到屏幕底部再出现）”，
+  Dock 空白处右键全局菜单也加了同名项（ID 2023）。开关关时行为与原来一字不差。
+- 判断口径（写死在这里）：**本显示器上有最大化窗口 = 隐藏；没有 = 显示**。
+  最大化用 `FullscreenDetector::HasMaximizedWindow()`（新增）判定：
+  `IsZoomed()`（WS_MAXIMIZE，含带 28px 顶栏预留的最大化窗口）或窗口矩形
+  盖满整屏（无边框最大化/全屏兜底）。跳过最小化、cloaked、工具窗口、
+  桌面/任务栏与 MacDock 自身窗口。**非最大化的普通窗口不触发**——桌面上
+  飘一个小窗口时 Dock 仍显示；遮住 Dock 的情况由 `smartHide` 管，
+  不是本开关的口径。
+- 复用现有状态机，不另起线程/定时器：`CheckOcclusion()`（260ms 节拍，
+  `kTimerOcclusion`）里 `wantHide` 增加 `dockAutoHide && maximized`，
+  与 `smartHide`/`hideOnFullscreen` 是“或”关系；`ApplyLiveConfig()` 的
+  `hideChanged` 也加了 `dockAutoHide`，设置里一拨开关立即生效。
+  唤出复用现有机制：隐藏后 `SyncInputWindowBounds()` 把 Dock 输入窗收成
+  屏幕底边 **3px** 的唤出带（不是 4px，这是现有机制的宽度，没改），
+  鼠标贴底命中它就置 `m_revealPending`，120ms（`hideRevealDelayMs`）
+  后唤出；鼠标离开 Dock 区域 **0.32s** 后再隐藏（`Step()` 里的
+  `m_hideCooldownSec`）。
+- 一个坑已修：`WM_MOUSEMOVE` 里贴底唤出原来被 `!m_fullscreenActive`
+  挡住——最大化窗口在 `menuBarReserveTop` 关时盖满整屏，
+  `m_fullscreenActive` 为 true，Dock 藏下去就再也唤不出来。
+  现在 `dockAutoHide` 开时允许唤出（Windows 任务栏自动隐藏也是贴边就能唤出；
+  真全屏游戏里贴底唤出 Dock 是可接受的代价，离开 0.32s 后仍会自动再藏）。
+
+**真机验证**：
+
+1. 开关开 → 纯桌面时 Dock 应显示；最大化浏览器 → Dock 滑出隐藏；
+   还原窗口 → Dock 回来。
+2. 最大化时鼠标贴到屏幕最底边 → Dock 唤出；鼠标移开 0.32s 后再藏。
+3. 开一个非最大化的小窗口 → Dock 应仍显示（口径如此，不是 bug）。
+4. 开关关 → 全屏隐藏/智能隐藏恢复成你之前的设置，不受本开关影响。
+
+### 13.2 顶栏透明 / 吸附颜色（新增功能，v3.2 里没有）
+
+**原因**：v3.2 顶栏毛玻璃不透明度是写死的（深色 0.28 / 浅色 0.36），
+`MenuBarWindow::Configure()` 与 `ApplyTheme()` 里写死，
+代码里没有任何按最大化状态切换的逻辑。“无最大化时透明、有最大化时着色”
+是 v3.4.x 的行为，v3.2 里要现写，不是被删掉的。
+
+**修法**：
+
+- `DockWindow::CheckOcclusion()` 每 260ms 节拍里算一次本显示器最大化状态
+  （与 13.1 共用 `HasMaximizedWindow()`），与隐藏开关无关——就算三个隐藏
+  开关全关，顶栏切换照样工作。只在状态变化时才调
+  `MenuBarWindow::SetMaximized()`（新增），内部只在变化时重建玻璃 tint，
+  不每帧重建表面。
+- `MenuBarWindow` 新增 `m_maximized`（初始 true = 着色态，与 v3.2 旧行为一致）：
+  有最大化窗口时 0.28/0.36，无最大化窗口（纯桌面）时 **0.05** 近乎透明，
+  只留文字图标，仍能吸附壁纸底色（HostBackdrop 模糊还在，只是 tint 几乎为零）。
+  `Configure()` 与 `ApplyTheme()` 都改走该成员，不再写死。
+- 一个坑已修：`GlassSurfaceWindow::RebuildBackdropBrush()` 全屏窗口路径
+  把 tint 钳在 `[0.12, 0.88]`，0.05 会被钳回 0.12，透明出不来；
+  下限改成 **0.05**（只改全屏窗口那支，卡片路径的 0.05 下限本来就够，不动）。
+
+**真机验证**：
+
+1. 纯桌面时顶栏应近乎透明，只能看到文字、图标和壁纸透过来；
+   最大化任意窗口 → 顶栏恢复毛玻璃着色；还原窗口 → 3 秒内（实为 260ms 节拍）
+   变回透明。
+2. 深色/浅色主题各试一次（着色值不同：深色 0.28、浅色 0.36）。
+3. 换显示器、开关菜单栏后，透明/着色状态不应卡住（`Configure()` 也走 `m_maximized`）。
+
+### 13.3 漏斗按官网对齐 + “有时不走漏斗” + 白色空三角
+
+**官网核对（已做过，见 §12）**：v3.4.8 宣传片 32 秒约 9.5–10.5 秒处，
+顶部保持全宽圆角、两侧微凹收拢、底部短平边约顶部 1/4 宽、内容随收窄一起
+横向压缩倾斜、整个吸入约 1 秒、220 层。
+
+**用户录屏逐帧结论**（3.8 秒，1920×1080@30fps，抽帧核对）：
+第 1 帧是最大化的资源管理器（白色窗口）；约 0.7 秒处出现一个白色三角往
+Dock 扎，三角里看不到窗口内容；随后资源管理器消失，设置窗口留在前面。
+白色三角不是“没画出来”，而是旧时序画出来的形状本身就是三角：
+顶部从 t=0.14 就开始往下走、底部从 t=0 就往 Dock 冲，窗口还没收窄就整体
+往下掉，0.5 秒里只剩一个往下扎的三角；叠加窗口本身通体白色，
+三角里就更看不到内容。真正的空白捕获（见下）是另一回事。
+
+**修法**：
+
+- **时长 0.90s → 0.50s**（用户 2026-11-28 补充：0.90s 太慢，要快一点的感觉）。
+  220 层不变。0.50s 在 180Hz 下约 90 帧、60Hz 下约 30 帧，仍够丝滑；
+  真机还觉得慢可再调到 0.40s（改 `GenieMinimizeOverlay::StartAnimation` 里
+  的 `m_durationSec` 与头文件默认值，两处要一起改）。
+- **时序重写**（`RenderFrame()`）：分两段，先收窄、后滑动。
+  Phase 1（t∈[0, 0.60]）只收窄不滑动——顶部 y 不动，底部口宽度从全宽
+  收到顶部宽度的 1/4；Phase 2（t∈[0.55, 1.00]）再整体滑入 Dock，
+  底部口从 1/4 宽继续收到 Dock 图标颈口（32px），顶部跟上。
+  底部口半宽用 `Lerp(顶部宽×0.125, 颈口半宽 16px, slidePhase)` 实现，
+  顶部全宽不动靠 `sCurve` 只收下半部。反向恢复共用同一条曲线倒着播，
+  同样先展开、后上移。`botY` 改为 `EaseInOutCubic(t/0.85)`，
+  底部在收窄段也同步向 Dock 伸展（经典漏斗的拉长感），顶部不动。
+- **白色空三角 guard**：新增 `IsBlankSnapshot()`——均匀采样最多 256 个像素，
+  全相同才判空白。捕获失败时 DIB 里可能全是同一个色（全白/全黑），
+  播出来就是白色空三角；真实窗口哪怕通体白色也有标题栏/侧栏/文字，
+  不会全像素相同。四处都过这个检查：新鲜缓存、极速现采、陈旧缓存、
+  恢复（`PlayGenieForMinimizedHwnd` / `RestoreWindowWithGenie`）。
+  空白就不用它，宁可直接最小化也不播一个空三角。
+  误判边界：通体纯色的实色窗口也会被判空白而跳过漏斗——极少见，可接受。
+- **“有时不走漏斗”回退路径核对**（全部核对过，不是猜的）：
+  | 路径 | 触发条件 | 本次修法 |
+  |---|---|---|
+  | Dock 图标点前台窗口最小化 | `MinimizeWindowWithGenie` | 已有顺序：新鲜缓存（<2s 且矩形不变）→ 极速现采 → 陈旧缓存 → 直接最小化；本次加空白检查 |
+  | 红黄绿按钮最小化 | `MinimizeHwndToDockWithGenie` → 同上 | 同上 |
+  | 点 Dock 图标，`ActivateOrToggleApp` 返回已最小化窗口 | `TriggerMinimizeTrailForSlot` → `PlayGenieForMinimizedHwnd`（缓存专用） | 缓存缺失时无法补采（窗口已最小化，抓不到画面），仍直接最小化，**这是剩余的直接最小化条件**，见下 |
+  | 恢复 | `RestoreWindowWithGenie` | 缓存缺失/空白/动画进行中时直接恢复，不变 |
+  | `enableMinimizeAnim` 关 | 全部路径 | 直接最小化/恢复，是开关本意，不变 |
+  - 本次修的缺口在**极速现采的门槛**：旧条件只认“前台窗口”——点 Dock 图标
+    最小化一个**后台窗口**时，哪怕它根本没被别的窗口盖住，也直接拒绝现采；
+    缓存又没有（后台缓存每 ~2s 只采前台窗口），就只能直接最小化。
+    新条件：前台窗口，或 Z 序在它之上的可见窗口没有一个与它相交
+    （`GetTopWindow` + `GW_HWNDNEXT` 逐个比矩形，跳过同进程/cloaked/
+    不可见/最小化窗口）。这时从屏幕 DC 拷回来的就是它自己的像素，
+    不会拷到遮挡物；真被盖住时仍拒绝。**点击路径上仍不调 PrintWindow**。
+
+**仍会直接最小化的条件（不要当 bug 报）**：
+
+1. 窗口已被别的窗口盖住且缓存里没有它（现采拒绝、缓存缺失）。
+2. 窗口从未做过前台、且通过 `ActivateOrToggleApp` 路径最小化（ trail 只能用缓存）。
+3. 快照是空白（全像素相同）——宁可直接最小化也不播空三角。
+4. `enableMinimizeAnim` 关，或上一个漏斗动画还在播（0.50s 内连点）。
+
+**真机验证**：
+
+1. 最大化资源管理器（白色窗口）最小化 5 次：应看到顶部保全宽、底部先收
+   到约 1/4 宽再滑入 Dock，全程 0.50s，能看到窗口内容跟着收窄，不应再出现
+   白色空三角；恢复同样从 Dock 颈口展开。
+2. 把一个窗口放在后台、不被盖住，点 Dock 图标最小化它：这次应走漏斗
+   （旧版这里直接消失）。
+3. 把一个窗口用别的窗口盖住一半再最小化：应走缓存漏斗或直接最小化，
+   不应出现盖住它的那个窗口的画面被吸进 Dock。
+4. 还觉得慢/快只报时长感觉即可，0.50s → 0.40s 是一行改动。
+
+### 13.4 拖窗口到屏幕中间上方出现分屏窗口（不是 MacDock 的功能）
+
+**核对结论**：在 `src/` 里 grep `Snap` / `分屏` / `贴靠`，MacDock 自身
+**没有任何分屏/吸附逻辑**——命中的只有 `Spring::Snap()`（弹簧复位方法名）
+和音乐胶囊的 `m_snap`（媒体会话快照），与窗口贴靠无关。
+拖窗口到屏幕顶部/中间上方出现的分屏选择，是 **Windows 11 原生 Snap Layouts**。
+
+**不要在 MacDock 里编一个开关**：那是系统行为，MacDock 管不着，
+也关不掉它。
+
+**关闭路径（Windows 设置，用户自己操作）**：设置 → 系统 → 多任务 →
+贴靠窗口 → 取消勾选“将窗口拖到屏幕顶部时显示贴靠布局”
+（同页的“将窗口拖到屏幕左/右边缘时自动贴靠”也可按需关掉）。
+关掉后拖窗口到屏幕上方不再弹出分屏窗口，MacDock 本身不受影响。
+
+### 13.5 本节改动文件
+
+`Config.h/.cpp`（`dockAutoHide`）、`FullscreenDetector.h/.cpp`
+（`HasMaximizedWindow`）、`DockWindow.h/.cpp`（`m_menuBarMaximized`、
+`CheckOcclusion`、全局菜单 2023、`ApplyLiveConfig`、`WM_MOUSEMOVE` 唤出）、
+`MenuBarWindow.h/.cpp`（`SetMaximized`/`m_maximized`）、
+`GlassSurfaceWindow.cpp`（tint 钳制下限 0.12→0.05）、
+`SettingsWindow.cpp`（开关 343）、`GenieMinimizeOverlay.h/.cpp`
+（时长 0.50s、时序重写、空白检查、Z 序现采放宽）、`BUILD.md`（新配置项说明）。
+
+**没有新增线程、没有新增定时器**：Dock 隐藏复用 260ms 的 `kTimerOcclusion`
+节拍与现有 `m_occludedHide`/`m_revealActive`/`m_hideProgress` 状态机；
+顶栏切换只在最大化状态变化时调一次 `ApplyTheme`；漏斗仍在同一条
+VSync 驱动上。`HasMaximizedWindow` 每 260ms 枚举一次顶层窗口，
+与 `Detect()` 已有的枚举同量级。

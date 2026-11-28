@@ -314,6 +314,10 @@ private:
     // 智能隐藏 / 全屏避让状态
     bool m_occludedHide = false;
     bool m_fullscreenActive = false;
+    // §13：本显示器上一次 CheckOcclusion 节拍看到的最大化状态（顶栏透明切换用）。
+    // true = 有最大化窗口，顶栏用 0.28/0.36 着色；false = 纯桌面，顶栏 0.05 近乎透明。
+    // 初始 true（与 v3.2 旧行为一致），只在状态变化时才调 MenuBarWindow::SetMaximized。
+    bool m_menuBarMaximized = true;
     bool m_revealActive = false;
     bool m_revealPending = false;
     float m_revealHoldSec = 0.0f;

@@ -117,9 +117,9 @@ private:
     LARGE_INTEGER m_startQpc{};
     LARGE_INTEGER m_prevStepQpc{};
     // 钳制后的累计动画时间：Step() 每帧最多累进 33ms（约两帧 @60Hz），
-    // 慢帧不会让 t 一次跳 0.1+ 造成肉眼可见的跳帧；代价是极端卡顿时动画总时长略超 0.30s。
+    // 慢帧不会让 t 一次跳 0.1+ 造成肉眼可见的跳帧；代价是极端卡顿时动画总时长略超 0.50s。
     float m_clampedElapsedSec = 0.0f;
-    float m_durationSec = 0.90f;
+    float m_durationSec = 0.50f;
 
     // 帧耗时统计（用于验证零卡顿）
     int m_frameCount = 0;

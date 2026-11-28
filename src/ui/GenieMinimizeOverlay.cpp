@@ -29,6 +29,22 @@ float EaseInQuad(float x) {
     return t * t;
 }
 
+// 快照是否“空白”：所有采样像素完全相同。捕获失败时 DIB 里可能全是
+// 同一个色（全白/全黑），播出来就是一个白色空三角。真实窗口哪怕是
+// 通体白色的资源管理器，也有标题栏/侧栏/文字，不会全像素相同。
+// 误判边界：通体纯色的实色窗口也会被判空白而跳过漏斗——极少见，可接受。
+bool IsBlankSnapshot(const IconBitmap& bmp) {
+    if (bmp.Empty() || bmp.bgra.size() < 4) return true;
+    const uint32_t* pixels = reinterpret_cast<const uint32_t*>(bmp.bgra.data());
+    const size_t pxCount = bmp.bgra.size() / 4;
+    const uint32_t first = pixels[0];
+    const size_t step = std::max<size_t>(1, pxCount / 256);
+    for (size_t i = step; i < pxCount; i += step) {
+        if (pixels[i] != first) return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 GenieMinimizeOverlay::~GenieMinimizeOverlay() {
@@ -110,11 +126,38 @@ IconBitmap GenieMinimizeOverlay::CaptureHwndFast(HWND hwnd, RECT& outRect, bool 
     SetStretchBltMode(hdcDst, COLORONCOLOR);
 
     bool ok = false;
-    // 极速路径（< 1.5ms）：如果窗口位于前台且在屏幕可视区域内，直接从桌面屏幕 DC 硬件 StretchBlt 拷贝，
-    // 彻底避开阻塞目标进程 80~200ms 的 PrintWindow + HALFTONE！
+    // 极速路径（< 1.5ms）：窗口实际没被遮住且在屏幕可视区域内，直接从桌面屏幕 DC
+    // 硬件 StretchBlt 拷贝，彻底避开阻塞目标进程 80~200ms 的 PrintWindow + HALFTONE！
+    // §13 放宽：旧条件只认“前台窗口”——点 Dock 图标最小化一个后台窗口时，
+    // 哪怕它根本没被别的窗口盖住，也直接拒绝现采；缓存又没有，就只能直接最小化，
+    // 这就是用户说的“有时不走漏斗”之一。新条件：前台窗口，或 Z 序在它之上的
+    // 可见窗口没有一个与它相交（这时从屏幕 DC 拷回来的就是它自己的像素，
+    // 不会拷到遮挡物的画面）。被别的窗口盖住时仍拒绝，不走 PrintWindow。
     const HWND fg = GetForegroundWindow();
-    const bool isUnobscuredForeground = (fg == hwnd) || (GetAncestor(fg, GA_ROOTOWNER) == hwnd);
-    if (isUnobscuredForeground) {
+    bool isUnobscured = (fg == hwnd) || (GetAncestor(fg, GA_ROOTOWNER) == hwnd);
+    if (!isUnobscured) {
+        isUnobscured = true;
+        for (HWND above = GetTopWindow(nullptr); above && above != hwnd;
+             above = GetNextWindow(above, GW_HWNDNEXT)) {
+            if (!IsWindowVisible(above) || IsIconic(above)) continue;
+            DWORD abovePid = 0;
+            GetWindowThreadProcessId(above, &abovePid);
+            if (abovePid == GetCurrentProcessId()) continue;  // MacDock 自身窗口不挡画面
+            DWORD cloaked = 0;
+            if (SUCCEEDED(DwmGetWindowAttribute(above, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) &&
+                cloaked != 0) {
+                continue;
+            }
+            RECT arc{};
+            if (!GetWindowRect(above, &arc)) continue;
+            RECT inter{};
+            if (IntersectRect(&inter, &arc, &wr)) {
+                isUnobscured = false;
+                break;
+            }
+        }
+    }
+    if (isUnobscured) {
         const int vLeft = GetSystemMetrics(SM_XVIRTUALSCREEN);
         const int vTop = GetSystemMetrics(SM_YVIRTUALSCREEN);
         const int vRight = vLeft + GetSystemMetrics(SM_CXVIRTUALSCREEN);
@@ -195,7 +238,8 @@ bool GenieMinimizeOverlay::MinimizeWindowWithGenie(HWND hwnd, int targetScreenX,
     // -> 陈旧缓存兜底 -> 都没有才返回 false 走直接最小化。
     const ULONGLONG now = GetTickCount64();
     auto it = m_cache.find(hwnd);
-    if (it != m_cache.end() && !it->second.bmp.Empty() && now - it->second.tickMs < 2000) {
+    // §13：新鲜缓存也要过空白检查——空白快照播出来就是白色空三角，不如不用它。
+    if (it != m_cache.end() && !IsBlankSnapshot(it->second.bmp) && now - it->second.tickMs < 2000) {
         // 缓存画面只有在窗口矩形没变时才可信；窗口刚被拖动/改大小就现采。
         RECT curWr{};
         const bool rectOk =
@@ -211,9 +255,10 @@ bool GenieMinimizeOverlay::MinimizeWindowWithGenie(HWND hwnd, int targetScreenX,
 
     RECT wr{};
     IconBitmap snap = CaptureHwndFast(hwnd, wr, false);
-    if (snap.Empty()) {
-        // 极速现采失败（窗口被遮挡等）：用陈旧缓存，别在点击线程上等 PrintWindow。
-        if (it != m_cache.end() && !it->second.bmp.Empty()) {
+    if (IsBlankSnapshot(snap)) {
+        // 极速现采失败（窗口被遮挡等）或采到一张空白图：用陈旧缓存，
+        // 别在点击线程上等 PrintWindow；陈旧缓存也没有/也是空白才直接最小化。
+        if (it != m_cache.end() && !IsBlankSnapshot(it->second.bmp)) {
             StartAnimation(it->second.bmp, it->second.lastRect, targetScreenX, targetScreenY, monitor,
                            hwnd, false, nullptr, it->second.tickMs, hwnd);
             return true;
@@ -231,7 +276,7 @@ bool GenieMinimizeOverlay::PlayGenieForMinimizedHwnd(HWND hwnd, int targetScreen
                                                      HMONITOR monitor) {
     if (!m_hwnd || !m_host || !m_gfx || !hwnd) return false;
     auto it = m_cache.find(hwnd);
-    if (it == m_cache.end() || it->second.bmp.Empty()) return false;
+    if (it == m_cache.end() || IsBlankSnapshot(it->second.bmp)) return false;
 
     // 卡顿根因 2（已修）：旧代码先把整张快照复制一份（CachedSnap copy），
     // 再按值传进 StartAnimation 又复制一次。动画只读 bmp 做 GPU 上传，
@@ -247,7 +292,7 @@ bool GenieMinimizeOverlay::RestoreWindowWithGenie(HWND hwnd, int dockScreenX, in
     // 只对已最小化的窗口做反向展开；前台/正常窗口直接走普通恢复，避免动画和真窗口重叠。
     if (!IsIconic(hwnd) || m_active) return false;
     auto it = m_cache.find(hwnd);
-    if (it == m_cache.end() || it->second.bmp.Empty()) return false;
+    if (it == m_cache.end() || IsBlankSnapshot(it->second.bmp)) return false;
 
     // 注意：快照是最小化那一刻（或最近一次前台缓存）的画面，恢复后窗口内容若在此期间变过，
     // 动画最后一帧会和真窗口有轻微不一致，属已知限制；真窗口恢复后即恢复正常。
@@ -364,7 +409,9 @@ void GenieMinimizeOverlay::StartAnimation(const IconBitmap& bmp, const RECT& src
     }
 
     m_active = true;
-    m_durationSec = 0.90f;
+    // 用户 2026-11-28 补充：0.90s 太慢，要快一点的感觉。改成 0.50s（220 层不变）：
+    // 180Hz 下约 90 帧、60Hz 下约 30 帧，仍够丝滑；还觉得慢可再调到 0.40s。
+    m_durationSec = 0.50f;
     m_frameCount = 0;
     m_frameMsAccum = 0.0;
 
@@ -398,11 +445,17 @@ void GenieMinimizeOverlay::RenderFrame(float t) {
     LARGE_INTEGER f0{}, f1{};
     QueryPerformanceCounter(&f0);
 
-    // 两阶段 macOS 真实神奇漏斗曲线：
-    // Phase 1 (t ∈ [0.00, 0.42])：底部迅速收拢为细窄颈口对准 Dock 图标（形成典型魔灯/漏斗轮廓）
-    // Phase 2 (t ∈ [0.22, 1.00])：窗口顶部沿漏斗通道高速「咻」一下滑入目标图标
-    const float funnelPhase = EaseInOutCubic(t / 0.44f);
-    const float slidePhase = EaseInQuad((t - 0.14f) / 0.86f);
+    // §13 两阶段时序重写（官网 v3.4.8 宣传片 + 用户录屏对照）：
+    // 旧时序 slidePhase 从 t=0.14 就让顶部往下走、botY 从 t=0 就往 Dock 冲，
+    // 窗口还没收窄就整体往下掉——用户录屏里只剩一个白色空三角往 Dock 扎，
+    // 根本看不到“顶部保全宽、底部先收拢”的漏斗。官网宣传片中段是：
+    // 顶部保持全宽圆角、两侧微凹收拢、底部短平边约顶部 1/4 宽。
+    // 新时序：Phase 1（t∈[0, 0.60]）只收窄不滑动——顶部 y 不动，
+    // 底部口宽度从全宽收到顶部宽度的 1/4；Phase 2（t∈[0.55, 1.00]）
+    // 再整体滑入 Dock，底部口从 1/4 宽继续收到 Dock 图标颈口（32px），顶部跟上。
+    // 反向恢复共用同一条曲线倒着播，同样先展开、后上移。
+    const float funnelPhase = EaseInOutCubic(t / 0.60f);
+    const float slidePhase = (t < 0.55f) ? 0.0f : EaseInOutCubic((t - 0.55f) / 0.45f);
     const float fadeAlpha = (t < 0.84f) ? 1.0f : mathx::Clamp((1.0f - t) / 0.16f, 0.0f, 1.0f);
 
     const float srcL = static_cast<float>(m_srcLocal.left) * m_scaleX;
@@ -411,12 +464,16 @@ void GenieMinimizeOverlay::RenderFrame(float t) {
     const float srcB = static_cast<float>(m_srcLocal.bottom) * m_scaleY;
     const float dstX = m_dstLocalX * m_scaleX;
     const float dstY = m_dstLocalY * m_scaleY;
+    const float srcW = srcR - srcL;
     const float halfNeck = 16.0f * m_scaleX;
-    const float dstLeft = dstX - halfNeck;
-    const float dstRight = dstX + halfNeck;
+    // 底部口半宽：收窄段结束时为顶部宽度的 1/8（全宽的 1/4），
+    // 滑动段再收到 Dock 图标颈口。顶部全宽不动，靠 sCurve 只收下半部。
+    const float mouthHalf = mathx::Lerp(srcW * 0.125f, halfNeck, slidePhase);
+    const float dstLeft = dstX - mouthHalf;
+    const float dstRight = dstX + mouthHalf;
 
     const float topY = mathx::Lerp(srcT, dstY, slidePhase);
-    const float botY = mathx::Lerp(srcB, dstY, EaseInOutCubic(std::min(1.0f, t * 1.18f)));
+    const float botY = mathx::Lerp(srcB, dstY, EaseInOutCubic(std::min(1.0f, t / 0.85f)));
     const float curH = std::max(1.0f, botY - topY);
 
     const D2D1_SIZE_F bmpSz = m_frameGpuBmp->GetSize();
@@ -472,10 +529,10 @@ bool GenieMinimizeOverlay::Step() {
 
     LARGE_INTEGER now{};
     QueryPerformanceCounter(&now);
-    // 卡顿根因 4（已修）：旧代码用原始 QPC 时间 / 0.30s 直接算 t，一帧慢了
+    // 卡顿根因 4（已修）：旧代码用原始 QPC 时间 / 时长直接算 t，一帧慢了
     // （Dock 布局、消息泵、DWM 抖动）t 就一次跳 0.1+，肉眼就是一卡一卡。
     // 现在每帧最多累进 33ms（约两帧 @60Hz，一帧 @30Hz 兜底），慢帧只会让
-    // 动画总时长略超 0.30s，不会跳帧。注意 App::Run 里 Dock 弹簧的 dt
+    // 动画总时长略超 0.50s，不会跳帧。注意 App::Run 里 Dock 弹簧的 dt
     // 本来就有 50ms 钳制，漏斗之前没做这一步。
     const double rawDeltaSec =
         static_cast<double>(now.QuadPart - m_prevStepQpc.QuadPart) /

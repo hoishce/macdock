@@ -71,6 +71,11 @@ struct DockConfig {
     bool enableMinimizeAnim = true;   // 窗口最小化/恢复动效与右侧缩略图管理
     bool smartHide = false;           // 智能隐藏（有窗口遮挡边缘时自动滑出）
     bool hideOnFullscreen = true;     // 全屏游戏/视频自动隐藏
+    // 补丁新增（§13）：Dock 一直隐藏。开时：本显示器上没有任何最大化窗口
+    // （纯桌面状态）Dock 显示；一旦有窗口最大化，Dock 滑出隐藏；鼠标移到
+    // 屏幕底部边缘（Dock 所在边，3px 唤出带，见 DockWindow::SyncInputWindowBounds）
+    // 时唤出，鼠标离开 Dock 区域 0.32s 后再隐藏。关时行为与原来一字不差。
+    bool dockAutoHide = false;        // Dock 一直隐藏（仅桌面时显示，鼠标贴底唤出）
 
     // ---- 灵动岛（Dynamic Island：胶囊 / 刘海屏 + 可选通知接管）----
     bool dynamicIslandEnabled = true;        // 启用顶部灵动岛

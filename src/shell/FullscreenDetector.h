@@ -7,4 +7,9 @@ struct OcclusionState {
 
 namespace FullscreenDetector {
 OcclusionState Detect(HMONITOR monitor, const RECT& dockScreenRectPx);
+// 本显示器上有无最大化窗口（§13 Dock 一直隐藏 + 顶栏透明切换共用）：
+// IsZoomed()（WS_MAXIMIZE，含带 28px 顶栏预留的最大化窗口）或窗口矩形
+// 覆盖整块显示器（无边框最大化/全屏）。跳过最小化、被 cloaked、工具窗口、
+// 桌面/任务栏与 MacDock 自身窗口。非最大化的普通窗口不算——那是 smartHide 的事。
+bool HasMaximizedWindow(HMONITOR monitor);
 }  // namespace FullscreenDetector

@@ -170,7 +170,10 @@ void GlassSurfaceWindow::RebuildBackdropBrush() {
     }
 
     if (m_fullWindow) {
-        const auto a = static_cast<uint8_t>(std::lround(mathx::Clamp(m_tintAlphaOverride, 0.12f, 0.88f) * 255.0f));
+        // §13：下限 0.12 -> 0.05，否则顶栏纯桌面态要的 0.05 近乎透明会被
+        // 钳回 0.12，透明效果出不来。只影响全屏窗口路径（顶栏），卡片路径
+        // 下面那支的 0.05 下限本来就够，不动。
+        const auto a = static_cast<uint8_t>(std::lround(mathx::Clamp(m_tintAlphaOverride, 0.05f, 0.88f) * 255.0f));
         const RgbaColor ft = m_theme.dark ? RgbaColor{14, 18, 28, a} : RgbaColor{242, 246, 254, a};
         m_tintBrush.Color(ft.ToWinRT());
         return;

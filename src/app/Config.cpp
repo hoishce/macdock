@@ -202,6 +202,7 @@ DockConfig DockConfig::LoadOrCreateDefault() {
     cfg.enableMinimizeAnim = ReadBoolOr(root, L"enableMinimizeAnim", cfg.enableMinimizeAnim);
     cfg.smartHide = ReadBoolOr(root, L"smartHide", cfg.smartHide);
     cfg.hideOnFullscreen = ReadBoolOr(root, L"hideOnFullscreen", cfg.hideOnFullscreen);
+    cfg.dockAutoHide = ReadBoolOr(root, L"dockAutoHide", cfg.dockAutoHide);
 
     cfg.dynamicIslandEnabled = ReadBoolOr(root, L"dynamicIslandEnabled", cfg.dynamicIslandEnabled);
     cfg.islandStyle = ReadStringOr(root, L"islandStyle", cfg.islandStyle);
@@ -393,6 +394,7 @@ bool DockConfig::Save() const {
     root.Insert(L"enableMinimizeAnim", JsonValue::CreateBooleanValue(enableMinimizeAnim));
     root.Insert(L"smartHide", JsonValue::CreateBooleanValue(smartHide));
     root.Insert(L"hideOnFullscreen", JsonValue::CreateBooleanValue(hideOnFullscreen));
+    root.Insert(L"dockAutoHide", JsonValue::CreateBooleanValue(dockAutoHide));
 
     root.Insert(L"dynamicIslandEnabled", JsonValue::CreateBooleanValue(dynamicIslandEnabled));
     root.Insert(L"islandStyle", JsonValue::CreateStringValue(islandStyle));

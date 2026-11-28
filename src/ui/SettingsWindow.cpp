@@ -77,6 +77,7 @@ constexpr int kCtrlWidgetPomodoro = 337;
 constexpr int kCtrlIslandEnabled = 340;
 constexpr int kCtrlIslandNotifs = 341;
 constexpr int kCtrlSuppressNativeToast = 342;
+constexpr int kCtrlDockAutoHide = 343;  // §13：Dock 一直隐藏（仅桌面时显示，鼠标贴底唤出）
 constexpr int kCtrlGlobalHotkeys = 316;
 constexpr int kCtrlHotCorners = 317;
 constexpr int kCtrlAutoStart = 318;
@@ -258,6 +259,7 @@ void SettingsWindow::BuildLayout() {
         addToggle(kCtrlWindowPreview, L"悬停运行中应用弹出 DWM 实时窗口缩略图");
         addToggle(kCtrlShowDownloads, L"右侧显示「下载」堆栈与未固定运行中应用");
         addToggle(kCtrlSmartHide, L"窗口靠近时智能自动隐藏 Dock");
+        addToggle(kCtrlDockAutoHide, L"Dock 一直隐藏（仅桌面时显示，鼠标移到屏幕底部再出现）");
         endCard(c1);
     } else if (m_activeTab == 1) {
         // ---- Tab 1: 窗口红黄绿控制、神奇最小化与 3D 台前调度 ----
@@ -550,6 +552,7 @@ bool SettingsWindow::GetToggleValue(int id) const {
     switch (id) {
         case kCtrlFollowMonitor: return m_config.followMouseMonitor;
         case kCtrlSmartHide: return m_config.smartHide;
+        case kCtrlDockAutoHide: return m_config.dockAutoHide;
         case kCtrlHideFullscreen: return m_config.hideOnFullscreen;
         case kCtrlShowUnpinned: return m_config.showRunningUnpinned;
         case kCtrlShowDownloads: return m_config.showDownloadsStack;
@@ -599,6 +602,7 @@ void SettingsWindow::ToggleItem(int id) {
     switch (id) {
         case kCtrlFollowMonitor: m_config.followMouseMonitor = !m_config.followMouseMonitor; break;
         case kCtrlSmartHide: m_config.smartHide = !m_config.smartHide; break;
+        case kCtrlDockAutoHide: m_config.dockAutoHide = !m_config.dockAutoHide; break;
         case kCtrlHideFullscreen: m_config.hideOnFullscreen = !m_config.hideOnFullscreen; break;
         case kCtrlShowUnpinned: m_config.showRunningUnpinned = !m_config.showRunningUnpinned; break;
         case kCtrlShowDownloads: {

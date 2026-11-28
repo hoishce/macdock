@@ -81,6 +81,7 @@ constexpr int kGlobalCmdRestoreRightMods = 2019;
 constexpr int kGlobalCmdMirrorAndroid = 2020;   // 手机镜像：安卓（scrcpy 外挂引擎）
 constexpr int kGlobalCmdMirrorIPhone = 2021;    // 手机镜像：iPhone（UxPlay 外挂引擎，Wi-Fi AirPlay）
 constexpr int kGlobalCmdMirrorStop = 2022;      // 手机镜像：停止当前镜像子进程
+constexpr int kGlobalCmdDockAutoHide = 2023;    // §13：Dock 一直隐藏（仅桌面时显示，鼠标贴底唤出）
 
 float ComputeContainerThicknessDip(const DockConfig& cfg) {
     const float maxIcon = cfg.iconSize * cfg.magnification;
@@ -600,7 +601,8 @@ void DockWindow::ApplyLiveConfig(const DockConfig& updated, bool persist) {
                                  (updated.enableMinimizeAnim != m_config.enableMinimizeAnim);
     const bool taskbarChanged = (updated.taskbarMode != m_config.taskbarMode);
     const bool hideChanged = (updated.smartHide != m_config.smartHide) ||
-                             (updated.hideOnFullscreen != m_config.hideOnFullscreen);
+                             (updated.hideOnFullscreen != m_config.hideOnFullscreen) ||
+                             (updated.dockAutoHide != m_config.dockAutoHide);
     const bool plateChanged = (std::fabs(updated.iconSize - m_config.iconSize) > 0.01f) ||
                               (std::fabs(updated.cornerRadius - m_config.cornerRadius) > 0.01f) ||
                               (std::fabs(updated.magnification - m_config.magnification) > 0.01f) ||
@@ -1481,7 +1483,17 @@ void DockWindow::PollBackgroundFeeds() {
 }
 
 void DockWindow::CheckOcclusion() {
-    if (!m_config.smartHide && !m_config.hideOnFullscreen) {
+    // §13 顶栏透明切换：最大化状态与隐藏开关无关，每 260ms 节拍都算一次，
+    // 只在变化时才调 MenuBarWindow::SetMaximized（内部只在变化时重建玻璃 tint，
+    // 不每帧重建表面）。无最大化窗口 = 纯桌面，顶栏 0.05 近乎透明，只留文字图标，
+    // 仍能吸附壁纸底色；有最大化窗口 = 恢复 0.28/0.36 着色。
+    const bool maximized = FullscreenDetector::HasMaximizedWindow(m_monitor);
+    if (maximized != m_menuBarMaximized) {
+        m_menuBarMaximized = maximized;
+        m_menuBar.SetMaximized(maximized);
+    }
+
+    if (!m_config.smartHide && !m_config.hideOnFullscreen && !m_config.dockAutoHide) {
         if (m_occludedHide || m_fullscreenActive) {
             m_occludedHide = false;
             m_fullscreenActive = false;
@@ -1516,8 +1528,16 @@ void DockWindow::CheckOcclusion() {
     const OcclusionState st = FullscreenDetector::Detect(m_monitor, dockRect);
     m_taskbar.SetFullscreenPaused(st.fullscreen);
 
+    // §13 Dock 一直隐藏：与 smartHide / hideOnFullscreen 是“或”关系，三者
+    // 任一成立 Dock 就隐藏。dockAutoHide 的口径是“本显示器上有最大化窗口”
+    // （上面算好的 maximized，IsZoomed 或盖满整屏）；非最大化的普通窗口
+    // 不触发——桌面上飘一个小窗口时 Dock 仍显示，遮住 Dock 才由 smartHide 管。
+    // 唤出复用现有状态机：隐藏后 SyncInputWindowBounds 把 Dock 输入窗收成
+    // 屏幕底边 3px 的唤出带，鼠标贴底命中它就置 m_revealPending，120ms 后
+    // m_revealActive 唤出，离开 Dock 区域 0.32s 后再隐藏（见 Step()）。
     const bool wantHide =
-        (m_config.hideOnFullscreen && st.fullscreen) || (m_config.smartHide && st.occluded);
+        (m_config.hideOnFullscreen && st.fullscreen) || (m_config.smartHide && st.occluded) ||
+        (m_config.dockAutoHide && maximized);
 
     if (wantHide != m_occludedHide || st.fullscreen != m_fullscreenActive) {
         m_occludedHide = wantHide;
@@ -2684,6 +2704,8 @@ void DockWindow::ShowGlobalContextMenu(int anchorScreenX, int anchorScreenY) {
         {kGlobalCmdTaskbarHide, L"任务栏：彻底隐藏（禁止底部唤起）", true, mode == TaskbarMode::Hide, false,
          false},
         {kGlobalCmdSmartHide, L"Dock 智能自动隐藏", true, m_config.smartHide, false, false},
+        {kGlobalCmdDockAutoHide, L"Dock 一直隐藏（仅桌面时显示）", true, m_config.dockAutoHide, false,
+         false},
         ContextMenuItem::Separator(),
         {kGlobalCmdReload, L"重新加载配置", true, false, false, false},
         {kGlobalCmdExit, L"退出 MacDock", true, false, true, false},
@@ -2762,6 +2784,13 @@ void DockWindow::ShowGlobalContextMenu(int anchorScreenX, int anchorScreenY) {
                 break;
             case kGlobalCmdSmartHide:
                 m_config.smartHide = !m_config.smartHide;
+                m_config.Save();
+                CheckOcclusion();
+                m_settings.SyncConfig(m_config);
+                Wake();
+                break;
+            case kGlobalCmdDockAutoHide:
+                m_config.dockAutoHide = !m_config.dockAutoHide;
                 m_config.Save();
                 CheckOcclusion();
                 m_settings.SyncConfig(m_config);
@@ -3462,7 +3491,12 @@ LRESULT DockWindow::HandleInputMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             m_pointerDipY = static_cast<float>(pt.y - m_windowTopPx) / m_dpiScale;
             m_pointerInside = true;
 
-            if (m_occludedHide && !m_revealActive && !m_fullscreenActive) {
+            // §13：dockAutoHide 开时允许贴底唤出，哪怕当前是全屏状态——
+            // Windows 任务栏自动隐藏也是贴边就能唤出。否则最大化窗口盖满整屏
+            // （menuBarReserveTop 关时）会把 m_fullscreenActive 置 true，
+            // Dock 藏下去就再也唤不出来。真全屏游戏里贴底唤出 Dock 是可接受的
+            // 代价，且离开 0.32s 后仍会自动再藏。
+            if (m_occludedHide && !m_revealActive && (!m_fullscreenActive || m_config.dockAutoHide)) {
                 m_revealPending = true;
             }
 

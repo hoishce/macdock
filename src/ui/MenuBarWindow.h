@@ -54,6 +54,10 @@ public:
                    bool trayCollapsed = false, const std::vector<std::wstring>& pinnedTrayApps = {});
     void SyncTrayPreferences(bool trayCollapsed, const std::vector<std::wstring>& pinnedTrayApps);
     void ApplyTheme(const Theme& theme);
+    // §13：按本显示器最大化状态切换顶栏玻璃着色。maximized=true 时用
+    // 0.28/0.36（v3.2 旧行为）；false（纯桌面）时用 0.05 近乎透明，只留
+    // 文字图标，仍能吸附壁纸底色。只在状态变化时重建 tint，不每帧调用。
+    void SetMaximized(bool maximized);
     void SetActiveAppName(const std::wstring& appName);
     void RefreshStatus();
     void Shutdown();
@@ -122,6 +126,9 @@ private:
 
     bool m_enabled = false;
     bool m_reserveTop = false;
+    // §13：上一次 SetMaximized 传入的最大化状态。初始 true = 着色态，
+    // 与 v3.2 旧行为一致；DockWindow 只在状态变化时调 SetMaximized。
+    bool m_maximized = true;
     bool m_appBarRegistered = false;
     HMONITOR m_monitor = nullptr;
     float m_dpiScale = 1.0f;

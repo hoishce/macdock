@@ -111,8 +111,10 @@ void MenuBarWindow::Configure(bool enabled, bool reserveTop, HMONITOR monitor, f
     m_widthDip = static_cast<float>(m_widthPx) / m_dpiScale;
 
     // iOS 26 / macOS Tahoe 通透液态玻璃菜单栏
+    // §13：着色强度跟最大化状态走（m_maximized，见 SetMaximized）。
+    // 纯桌面时 0.05 近乎透明，有最大化窗口时 0.28/0.36。
     m_glass.ConfigureFullWindow(m_widthPx, m_heightPx, m_dpiScale, m_theme, 28.0f,
-                                m_theme.dark ? 0.28f : 0.36f);
+                                m_maximized ? (m_theme.dark ? 0.28f : 0.36f) : 0.05f);
     m_boldFmt = m_glass.CreateTextFormat(12.5f, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, true);
     m_regFmt = m_glass.CreateTextFormat(12.5f, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER, true);
     m_batInsideFmt =
@@ -151,7 +153,15 @@ bool MenuBarWindow::IsTrayAppPinned(const std::wstring& pinKey) const {
 void MenuBarWindow::ApplyTheme(const Theme& theme) {
     m_theme = theme;
     if (!m_enabled || !m_hwnd) return;
-    m_glass.ApplyTheme(theme, theme.dark ? 0.28f : 0.36f);
+    m_glass.ApplyTheme(theme, m_maximized ? (theme.dark ? 0.28f : 0.36f) : 0.05f);
+    Redraw();
+}
+
+void MenuBarWindow::SetMaximized(bool maximized) {
+    if (maximized == m_maximized) return;
+    m_maximized = maximized;
+    if (!m_enabled || !m_hwnd) return;
+    m_glass.ApplyTheme(m_theme, maximized ? (m_theme.dark ? 0.28f : 0.36f) : 0.05f);
     Redraw();
 }
 
