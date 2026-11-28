@@ -12,7 +12,7 @@ constexpr int kMaxCaptureSide = 480;
 constexpr float kSurfaceScale = 0.68f;
 constexpr int kMaxSurfaceW = 1280;
 constexpr int kMaxSurfaceH = 900;
-constexpr int kGenieSlices = 128;
+constexpr int kGenieSlices = 220;
 
 float SmoothStep(float x) {
     const float t = mathx::Clamp(x, 0.0f, 1.0f);
@@ -364,7 +364,7 @@ void GenieMinimizeOverlay::StartAnimation(const IconBitmap& bmp, const RECT& src
     }
 
     m_active = true;
-    m_durationSec = 0.40f;
+    m_durationSec = 0.90f;
     m_frameCount = 0;
     m_frameMsAccum = 0.0;
 
@@ -448,9 +448,13 @@ void GenieMinimizeOverlay::RenderFrame(float t) {
             const float sliceL = mathx::Lerp(srcL, leftFunnel, funnelPhase);
             const float sliceR = mathx::Lerp(srcR, rightFunnel, funnelPhase);
             if (sliceR - sliceL < 0.6f) continue;
+            // 打开时边缘色块：快照是整屏 StretchBlt 抓的，窗口最外圈 1-2px 是边框/
+            // 阴影/圆角外的桌面色，用 ALPHA_MODE_IGNORE 当不透明画上去，展开时
+            // 就在窗口边缘露出一圈色块。左右各内收 1.5px（表面坐标）把这圈裁掉，
+            // 圆角处仍可能有残留，若实测还在，需再把快照源矩形内收或加圆角裁剪。
 
-            const D2D1_RECT_F dstRc = D2D1::RectF(sliceL, y0, sliceR, y1);
-            const D2D1_RECT_F srcRc = D2D1::RectF(0.0f, bmpSz.height * u0, bmpSz.width, bmpSz.height * u1);
+            const D2D1_RECT_F dstRc = D2D1::RectF(sliceL + 1.5f, y0, sliceR - 1.5f, y1);
+            const D2D1_RECT_F srcRc = D2D1::RectF(bmpSz.width * 0.004f, bmpSz.height * u0, bmpSz.width * 0.996f, bmpSz.height * u1);
             ctx->DrawBitmap(m_frameGpuBmp.get(), &dstRc, fadeAlpha, D2D1_INTERPOLATION_MODE_LINEAR,
                             &srcRc);
         }

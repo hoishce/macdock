@@ -119,7 +119,7 @@ private:
     // 钳制后的累计动画时间：Step() 每帧最多累进 33ms（约两帧 @60Hz），
     // 慢帧不会让 t 一次跳 0.1+ 造成肉眼可见的跳帧；代价是极端卡顿时动画总时长略超 0.30s。
     float m_clampedElapsedSec = 0.0f;
-    float m_durationSec = 0.40f;
+    float m_durationSec = 0.90f;
 
     // 帧耗时统计（用于验证零卡顿）
     int m_frameCount = 0;
