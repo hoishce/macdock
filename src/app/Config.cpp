@@ -241,6 +241,14 @@ DockConfig DockConfig::LoadOrCreateDefault() {
     cfg.showNotificationBanners = ReadBoolOr(root, L"showNotificationBanners", cfg.showNotificationBanners);
     cfg.suppressNativeToast = ReadBoolOr(root, L"suppressNativeToast", cfg.suppressNativeToast);
 
+    // 手机镜像（外挂引擎路径；空 = 自动查找，见 MirrorLauncher）。
+    cfg.androidMirrorExePath = ReadStringOr(root, L"androidMirrorExePath", L"");
+    cfg.iPhoneMirrorExePath = ReadStringOr(root, L"iPhoneMirrorExePath", L"");
+    cfg.androidMirrorTcpIp = ReadStringOr(root, L"androidMirrorTcpIp", L"");
+    cfg.iPhoneMirrorServerName =
+        ReadStringOr(root, L"iPhoneMirrorServerName", cfg.iPhoneMirrorServerName);
+    if (cfg.iPhoneMirrorServerName.empty()) cfg.iPhoneMirrorServerName = L"MacDock";
+
     cfg.desktopWidgetsEnabled = ReadBoolOr(root, L"desktopWidgetsEnabled", cfg.desktopWidgetsEnabled);
     cfg.weatherCity = ReadStringOr(root, L"weatherCity", L"");
     cfg.quickNote = ReadStringOr(root, L"quickNote", CreateDefaultConfig().quickNote);
@@ -409,6 +417,18 @@ bool DockConfig::Save() const {
     }
     root.Insert(L"showNotificationBanners", JsonValue::CreateBooleanValue(showNotificationBanners));
     root.Insert(L"suppressNativeToast", JsonValue::CreateBooleanValue(suppressNativeToast));
+
+    // 手机镜像（外挂引擎路径；只在非空时写入，空值表示自动查找）。
+    if (!androidMirrorExePath.empty()) {
+        root.Insert(L"androidMirrorExePath", JsonValue::CreateStringValue(androidMirrorExePath));
+    }
+    if (!iPhoneMirrorExePath.empty()) {
+        root.Insert(L"iPhoneMirrorExePath", JsonValue::CreateStringValue(iPhoneMirrorExePath));
+    }
+    if (!androidMirrorTcpIp.empty()) {
+        root.Insert(L"androidMirrorTcpIp", JsonValue::CreateStringValue(androidMirrorTcpIp));
+    }
+    root.Insert(L"iPhoneMirrorServerName", JsonValue::CreateStringValue(iPhoneMirrorServerName));
 
     root.Insert(L"desktopWidgetsEnabled", JsonValue::CreateBooleanValue(desktopWidgetsEnabled));
     root.Insert(L"weatherCity", JsonValue::CreateStringValue(weatherCity));

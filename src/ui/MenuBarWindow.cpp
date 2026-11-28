@@ -77,7 +77,16 @@ void MenuBarWindow::Configure(bool enabled, bool reserveTop, HMONITOR monitor, f
                               const std::vector<std::wstring>& pinnedTrayApps) {
     m_enabled = enabled;
     m_reserveTop = reserveTop;
+    // 补丁：切屏时先注销旧显示器上的 AppBar 预留，再在新显示器上注册。
+    // 原代码只调 RegisterTopAppBar()，它在已注册时跳过 ABM_NEW、直接 ABM_SETPOS；
+    // 实测语义上 SETPOS 能移动预留区，但旧屏的工作区可能残留 28px 空带，
+    // 先 ABM_REMOVE 再 ABM_NEW 是最稳妥的切屏路径。
+    const HMONITOR prevMonitor = m_monitor;
+    const bool monitorChanged = prevMonitor && monitor && prevMonitor != monitor;
     m_monitor = monitor ? monitor : MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    if (monitorChanged && m_appBarRegistered) {
+        UnregisterTopAppBar();
+    }
     m_dpiScale = std::max(1.0f, dpiScale);
     m_theme = theme;
     m_trayCollapsed = trayCollapsed;

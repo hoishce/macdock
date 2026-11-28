@@ -45,7 +45,10 @@ struct DockConfig {
 
     // ---- Dock 位置与任务栏联动 ----
     std::wstring dockPosition = L"bottom";  // "bottom" | "left" | "right"
-    bool followMouseMonitor = false;        // 多显示器随鼠标切换显示屏幕
+    // 补丁改动：默认 true。Dock+顶栏在 v3.2 里只活在一块 m_monitor 上；跟鼠标走，
+    // 鼠标到哪块屏，Dock/顶栏/灵动岛就跟到哪块屏，另一块屏才不会出现“有顶栏盖图标、
+    // 另一块屏什么都没有”的不一致。想固定在一块屏上时在设置里关掉即可。
+    bool followMouseMonitor = true;         // 多显示器随鼠标切换显示屏幕
     std::wstring taskbarMode = L"hide";     // "keep" | "hide" | "appbar"
 
     // ---- Dock 内置入口与关联音乐播放器 ----
@@ -84,7 +87,10 @@ struct DockConfig {
 
     // ---- 顶部菜单栏、后台托盘固定/收缩与自有通知中心 ----
     bool menuBarEnabled = true;             // 顶部 macOS 毛玻璃菜单栏（展示当前账户头像与原色后台应用图标）
-    bool menuBarReserveTop = false;         // 菜单栏通过 AppBar 预留顶部 28px 工作区
+    // 补丁改动：默认 true。顶栏是 HWND_TOPMOST 置顶窗口，28 DIP 高；不预留时最大化窗口
+    // 会顶到屏幕最顶上、钻到顶栏下面，标题栏/标签页被盖住。预留后最大化窗口从顶栏下方
+    // 开始。注意：这只影响最大化窗口，不移动已经摆好的 Explorer 桌面图标（见 PATCH_NOTES.md）。
+    bool menuBarReserveTop = true;          // 菜单栏通过 AppBar 预留顶部 28px 工作区
     bool menuBarTrayCollapsed = false;      // 顶部菜单栏后台应用收缩状态（收缩时仅展示固定项）
     std::vector<std::wstring> pinnedTrayApps;  // 固定在顶部菜单栏的后台应用标识（小写 exe 文件名或规范路径）
     bool showNotificationBanners = true;    // MacDock 自有右上角液态玻璃通知横幅弹窗
@@ -101,6 +107,15 @@ struct DockConfig {
     std::wstring launchpadHotkey = L"alt+space";    // 启动台快捷键："alt+space" | "ctrl+alt+l" | "alt+a" | "ctrl+shift+space" | "f4"
     std::wstring spotlightHotkey = L"alt+q";        // Spotlight 聚焦搜索快捷键："alt+q" | "ctrl+alt+f" | "alt+s"
     bool enableHotCorners = false;                  // 屏幕热角（左上角 Mission Control / 右上角启动台）
+
+    // ---- 手机镜像（外挂引擎，最小集成；见 src/shell/MirrorLauncher.h 与 PATCH_NOTES.md）----
+    // v3.2 源码里没有镜像功能，镜像由外部开源引擎子进程提供，不随 MacDock 编译打包。
+    // 路径为空时按“MacDock.exe 所在目录\engines\…\*.exe → 系统 PATH”顺序查找；找不到则
+    // 菜单点击无反应（仅写日志），不伪装成功。
+    std::wstring androidMirrorExePath;      // scrcpy.exe 完整路径（空 = 自动查找 engines\scrcpy\scrcpy.exe）
+    std::wstring iPhoneMirrorExePath;       // uxplay.exe 完整路径（空 = 自动查找 engines\uxplay\uxplay.exe）
+    std::wstring androidMirrorTcpIp;        // 安卓 Wi-Fi 镜像目标，如 "192.168.1.50:5555"；空 = USB
+    std::wstring iPhoneMirrorServerName = L"MacDock";  // iPhone 屏幕镜像列表里显示的 AirPlay 接收器名
 
     std::vector<DockItemConfig> pinned;
 

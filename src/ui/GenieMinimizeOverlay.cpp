@@ -187,20 +187,43 @@ bool GenieMinimizeOverlay::MinimizeWindowWithGenie(HWND hwnd, int targetScreenX,
                                                    HMONITOR monitor) {
     if (!m_hwnd || !m_host || !m_gfx || !hwnd || !IsWindow(hwnd)) return false;
 
-    RECT wr{};
-    IconBitmap snap = CaptureHwndFast(hwnd, wr, true);
-    if (snap.Empty()) {
-        auto it = m_cache.find(hwnd);
-        if (it != m_cache.end() && !it->second.bmp.Empty()) {
-            snap = it->second.bmp;
-            wr = it->second.lastRect;
+    // 卡顿根因 1（已修）：旧代码点击时先做一次全新捕获，窗口非前台/被遮挡时
+    // 极速 BitBlt 失败就同步走 PrintWindow（阻塞目标进程 80~200ms，全屏大窗口
+    // 还要先分配一张全分辨率位图），第一帧迟迟出不来。
+    // 现在的顺序：新鲜缓存（PollBackgroundFeeds 每 ~2s 用 <1.5ms 极速 BitBlt 采的
+    // 前台快照）-> 仅极速 BitBlt 现采（绝不在点击路径上调 PrintWindow）
+    // -> 陈旧缓存兜底 -> 都没有才返回 false 走直接最小化。
+    const ULONGLONG now = GetTickCount64();
+    auto it = m_cache.find(hwnd);
+    if (it != m_cache.end() && !it->second.bmp.Empty() && now - it->second.tickMs < 2000) {
+        // 缓存画面只有在窗口矩形没变时才可信；窗口刚被拖动/改大小就现采。
+        RECT curWr{};
+        const bool rectOk =
+            SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &curWr, sizeof(curWr))) ||
+            GetWindowRect(hwnd, &curWr);
+        if (rectOk && curWr.left == it->second.lastRect.left && curWr.top == it->second.lastRect.top &&
+            curWr.right == it->second.lastRect.right && curWr.bottom == it->second.lastRect.bottom) {
+            StartAnimation(it->second.bmp, it->second.lastRect, targetScreenX, targetScreenY, monitor,
+                           hwnd, false, nullptr, it->second.tickMs, hwnd);
+            return true;
         }
-    } else {
-        m_cache[hwnd] = CachedSnap{snap, wr, GetTickCount64()};
     }
 
-    if (snap.Empty()) return false;
-    StartAnimation(std::move(snap), wr, targetScreenX, targetScreenY, monitor, hwnd);
+    RECT wr{};
+    IconBitmap snap = CaptureHwndFast(hwnd, wr, false);
+    if (snap.Empty()) {
+        // 极速现采失败（窗口被遮挡等）：用陈旧缓存，别在点击线程上等 PrintWindow。
+        if (it != m_cache.end() && !it->second.bmp.Empty()) {
+            StartAnimation(it->second.bmp, it->second.lastRect, targetScreenX, targetScreenY, monitor,
+                           hwnd, false, nullptr, it->second.tickMs, hwnd);
+            return true;
+        }
+        return false;
+    }
+    // StartAnimation 只按 const& 读 bmp 做 GPU 上传，返回后 snap 不再被动画使用，
+    // 此时再 move 进缓存 —— 旧代码先复制一份进缓存、再按值传进动画，白白复制两次。
+    StartAnimation(snap, wr, targetScreenX, targetScreenY, monitor, hwnd, false, nullptr, now, hwnd);
+    m_cache[hwnd] = CachedSnap{std::move(snap), wr, now};
     return true;
 }
 
@@ -210,15 +233,38 @@ bool GenieMinimizeOverlay::PlayGenieForMinimizedHwnd(HWND hwnd, int targetScreen
     auto it = m_cache.find(hwnd);
     if (it == m_cache.end() || it->second.bmp.Empty()) return false;
 
-    const CachedSnap copy = it->second;
-    StartAnimation(copy.bmp, copy.lastRect, targetScreenX, targetScreenY, monitor, nullptr);
+    // 卡顿根因 2（已修）：旧代码先把整张快照复制一份（CachedSnap copy），
+    // 再按值传进 StartAnimation 又复制一次。动画只读 bmp 做 GPU 上传，
+    // 直接传缓存里的引用即可，StartAnimation 不改 m_cache。
+    StartAnimation(it->second.bmp, it->second.lastRect, targetScreenX, targetScreenY, monitor, nullptr,
+                   false, nullptr, it->second.tickMs, hwnd);
     return true;
 }
 
-void GenieMinimizeOverlay::StartAnimation(IconBitmap bmp, const RECT& srcScreenRect, int targetScreenX,
-                                          int targetScreenY, HMONITOR monitor,
-                                          HWND hwndToMinimizeAfterCapture) {
+bool GenieMinimizeOverlay::RestoreWindowWithGenie(HWND hwnd, int dockScreenX, int dockScreenY,
+                                                  HMONITOR monitor) {
+    if (!m_hwnd || !m_host || !m_gfx || !hwnd || !IsWindow(hwnd)) return false;
+    // 只对已最小化的窗口做反向展开；前台/正常窗口直接走普通恢复，避免动画和真窗口重叠。
+    if (!IsIconic(hwnd) || m_active) return false;
+    auto it = m_cache.find(hwnd);
+    if (it == m_cache.end() || it->second.bmp.Empty()) return false;
+
+    // 注意：快照是最小化那一刻（或最近一次前台缓存）的画面，恢复后窗口内容若在此期间变过，
+    // 动画最后一帧会和真窗口有轻微不一致，属已知限制；真窗口恢复后即恢复正常。
+    // 卡顿根因 2（已修）：旧代码复制整张快照再按值传参；直接传缓存引用，StartAnimation 不改 m_cache。
+    StartAnimation(it->second.bmp, it->second.lastRect, dockScreenX, dockScreenY, monitor, nullptr, true,
+                   hwnd, it->second.tickMs, hwnd);
+    return true;
+}
+
+void GenieMinimizeOverlay::StartAnimation(const IconBitmap& bmp, const RECT& srcScreenRect,
+                                          int targetScreenX, int targetScreenY, HMONITOR monitor,
+                                          HWND hwndToMinimizeAfterCapture, bool reverse,
+                                          HWND hwndToRestoreAfterAnimation, ULONGLONG snapTickMs,
+                                          HWND snapHwnd) {
     StopAnimation();
+    m_reverse = reverse;
+    m_hwndToRestoreAfterAnimation = reverse ? hwndToRestoreAfterAnimation : nullptr;
 
     HMONITOR mon = monitor ? monitor : MonitorFromPoint(POINT{targetScreenX, targetScreenY},
                                                         MONITOR_DEFAULTTONEAREST);
@@ -262,31 +308,59 @@ void GenieMinimizeOverlay::StartAnimation(IconBitmap bmp, const RECT& srcScreenR
     m_dstLocalX = static_cast<float>(targetScreenX - m_boxLeft);
     m_dstLocalY = static_cast<float>(targetScreenY - m_boxTop);
 
-    // 上传源窗口画面到 GPU（使用 D2D1_ALPHA_MODE_IGNORE 省去 CPU 像素预处理）
-    m_frameGpuBmp = nullptr;
-    if (auto* resCtx = m_gfx->ResourceContext()) {
-        const auto props = D2D1::BitmapProperties1(
-            D2D1_BITMAP_OPTIONS_NONE,
-            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE));
-        resCtx->CreateBitmap(D2D1::SizeU(static_cast<UINT32>(bmp.width), static_cast<UINT32>(bmp.height)),
-                             bmp.bgra.data(), static_cast<UINT32>(bmp.width) * 4, props,
-                             m_frameGpuBmp.put());
+    // 上传源窗口画面到 GPU（使用 D2D1_ALPHA_MODE_IGNORE 省去 CPU 像素预处理）。
+    // 卡顿根因 3（已修）：恢复动画用的就是最小化时那张快照，旧代码每次动画都
+    // 重新 CreateBitmap 上传；同一窗口同一快照 tick 直接复用上次的 GPU 位图。
+    // 新快照（tick 为 0 或不匹配）才重新上传，并记录身份供下次复用。
+    const bool gpuBmpReusable =
+        m_frameGpuBmp && snapHwnd && snapTickMs != 0 && snapHwnd == m_gpuBmpHwnd &&
+        snapTickMs == m_gpuBmpTickMs && bmp.width == m_gpuBmpW && bmp.height == m_gpuBmpH;
+    if (!gpuBmpReusable) {
+        m_frameGpuBmp = nullptr;
+        if (auto* resCtx = m_gfx->ResourceContext()) {
+            const auto props = D2D1::BitmapProperties1(
+                D2D1_BITMAP_OPTIONS_NONE,
+                D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE));
+            resCtx->CreateBitmap(
+                D2D1::SizeU(static_cast<UINT32>(bmp.width), static_cast<UINT32>(bmp.height)),
+                bmp.bgra.data(), static_cast<UINT32>(bmp.width) * 4, props, m_frameGpuBmp.put());
+        }
+        if (m_frameGpuBmp) {
+            m_gpuBmpHwnd = snapHwnd;
+            m_gpuBmpTickMs = snapTickMs;
+            m_gpuBmpW = bmp.width;
+            m_gpuBmpH = bmp.height;
+        }
     }
     if (!m_frameGpuBmp) {
         if (hwndToMinimizeAfterCapture && IsWindow(hwndToMinimizeAfterCapture)) {
             ShowWindowAsync(hwndToMinimizeAfterCapture, SW_MINIMIZE);
         }
+        if (m_reverse && m_hwndToRestoreAfterAnimation &&
+            IsWindow(m_hwndToRestoreAfterAnimation)) {
+            // GPU 上传失败：反向动画播不出来，直接普通恢复，避免窗口卡在最小化状态。
+            ShowWindowAsync(m_hwndToRestoreAfterAnimation, SW_RESTORE);
+        }
+        m_reverse = false;
+        m_hwndToRestoreAfterAnimation = nullptr;
         return;
     }
 
+    // 卡顿根因 3（已修）：旧代码每次动画都新建 CompositionDrawingSurface
+    // （StopAnimation 还把它置空），并在尺寸不变时也无条件 Resize ——
+    // 都是点击路径上的同步合成器分配。表面现在跨动画复用，只有尺寸变了才 Resize。
     if (!m_surface) {
         m_surface = m_host->CreateDrawingSurface(m_surfW, m_surfH);
         auto brush = m_host->GetCompositor().CreateSurfaceBrush(m_surface);
         brush.Stretch(wuc::CompositionStretch::Fill);
         brush.BitmapInterpolationMode(wuc::CompositionBitmapInterpolationMode::Linear);
         m_canvasVisual.Brush(brush);
-    } else {
+        m_surfaceW = m_surfW;
+        m_surfaceH = m_surfH;
+    } else if (m_surfW != m_surfaceW || m_surfH != m_surfaceH) {
         m_surface.Resize({m_surfW, m_surfH});
+        m_surfaceW = m_surfW;
+        m_surfaceH = m_surfH;
     }
 
     m_active = true;
@@ -297,14 +371,24 @@ void GenieMinimizeOverlay::StartAnimation(IconBitmap bmp, const RECT& srcScreenR
     SetWindowPos(m_hwnd, HWND_TOPMOST, m_boxLeft, m_boxTop, m_boxW, m_boxH,
                  SWP_NOACTIVATE | SWP_SHOWWINDOW);
 
-    // 先绘制首帧覆盖在原窗口精确位置，随后异步最小化目标窗口，最后记录计时起点（首帧 0 掉帧！）
-    RenderFrame(0.0f);
+    if (m_reverse) {
+        // 反向：首帧即漏斗颈口（RenderFrame(1.0f) 的收拢态），真窗口仍保持最小化，
+        // 动画播完才在 Step() 里恢复；正向则首帧是完整窗口，随后才最小化真窗口。
+        RenderFrame(1.0f);
+    } else {
+        // 先绘制首帧覆盖在原窗口精确位置，随后异步最小化目标窗口，最后记录计时起点（首帧 0 掉帧！）
+        RenderFrame(0.0f);
 
-    if (hwndToMinimizeAfterCapture && IsWindow(hwndToMinimizeAfterCapture)) {
-        ShowWindowAsync(hwndToMinimizeAfterCapture, SW_MINIMIZE);
+        if (hwndToMinimizeAfterCapture && IsWindow(hwndToMinimizeAfterCapture)) {
+            ShowWindowAsync(hwndToMinimizeAfterCapture, SW_MINIMIZE);
+        }
     }
 
     QueryPerformanceCounter(&m_startQpc);
+    // 卡顿根因 4（已修）：Step() 不再用原始 QPC 时间直接算 t，而是用钳制后的
+    // 累计时间；从这里起，每帧最多累进 33ms，慢帧只延长动画、不跳帧。
+    m_prevStepQpc = m_startQpc;
+    m_clampedElapsedSec = 0.0f;
     if (m_onWake) m_onWake();
 }
 
@@ -381,29 +465,62 @@ bool GenieMinimizeOverlay::Step() {
 
     LARGE_INTEGER now{};
     QueryPerformanceCounter(&now);
-    const float elapsed = static_cast<float>(static_cast<double>(now.QuadPart - m_startQpc.QuadPart) /
-                                             static_cast<double>(std::max<LONGLONG>(1, m_qpcFreq.QuadPart)));
-    const float t = mathx::Clamp(elapsed / m_durationSec, 0.0f, 1.0f);
+    // 卡顿根因 4（已修）：旧代码用原始 QPC 时间 / 0.30s 直接算 t，一帧慢了
+    // （Dock 布局、消息泵、DWM 抖动）t 就一次跳 0.1+，肉眼就是一卡一卡。
+    // 现在每帧最多累进 33ms（约两帧 @60Hz，一帧 @30Hz 兜底），慢帧只会让
+    // 动画总时长略超 0.30s，不会跳帧。注意 App::Run 里 Dock 弹簧的 dt
+    // 本来就有 50ms 钳制，漏斗之前没做这一步。
+    const double rawDeltaSec =
+        static_cast<double>(now.QuadPart - m_prevStepQpc.QuadPart) /
+        static_cast<double>(std::max<LONGLONG>(1, m_qpcFreq.QuadPart));
+    m_prevStepQpc = now;
+    m_clampedElapsedSec += static_cast<float>(std::clamp(rawDeltaSec, 0.0, 0.033));
+    const float t = mathx::Clamp(m_clampedElapsedSec / m_durationSec, 0.0f, 1.0f);
 
     if (t >= 1.0f) {
         if (m_frameCount > 0) {
             m_lastAvgFrameMs = static_cast<float>(m_frameMsAccum / m_frameCount);
         }
+        // 反向播完：先藏起覆盖层，再恢复真窗口（同一矩形、无缝接上最后一帧），随后置顶。
+        // 顺序不能反——先恢复真窗口会让它闪现在覆盖层下面一帧。
+        const bool reverse = m_reverse;
+        const HWND toRestore = m_hwndToRestoreAfterAnimation;
         StopAnimation();
+        if (reverse && toRestore && IsWindow(toRestore)) {
+            ShowWindowAsync(toRestore, SW_RESTORE);
+            BringWindowToTop(toRestore);
+            SetForegroundWindow(toRestore);
+        }
         return false;
     }
 
-    RenderFrame(t);
+    // 反向：同一条漏斗曲线倒着播（t=1 收拢在 Dock 颈口 -> t=0 完整窗口）。
+    RenderFrame(m_reverse ? (1.0f - t) : t);
     return true;
 }
 
 void GenieMinimizeOverlay::StopAnimation() {
     m_active = false;
+    m_reverse = false;
+    m_hwndToRestoreAfterAnimation = nullptr;
     if (m_hwnd) {
         ShowWindow(m_hwnd, SW_HIDE);
     }
+    // 卡顿根因 3（已修）：旧代码在这里把 m_frameGpuBmp 和 m_surface 都置空，
+    // 还把画布 Brush 清掉，下次动画要在点击路径上重建合成器表面 + 重新上传位图。
+    // 现在两者都跨动画保留（只占一张 ≤480 边快照位图 + 一个 ≤1280×900 表面），
+    // 下次同尺寸动画零重建；设备丢失时由 InvalidateGpuResources() 统一丢弃。
+}
+
+void GenieMinimizeOverlay::InvalidateGpuResources() {
     m_frameGpuBmp = nullptr;
+    m_gpuBmpHwnd = nullptr;
+    m_gpuBmpTickMs = 0;
+    m_gpuBmpW = 0;
+    m_gpuBmpH = 0;
     m_surface = nullptr;
+    m_surfaceW = 0;
+    m_surfaceH = 0;
     if (m_canvasVisual) m_canvasVisual.Brush(nullptr);
 }
 

@@ -131,6 +131,9 @@ private:
     void UpdateMusicPopupHover(int hoverIdx, float dt);
     void GetDockTargetScreenPointForHwnd(HWND hwnd, int& outScreenX, int& outScreenY) const;
     void MinimizeHwndToDockWithGenie(HWND hwnd);
+    // 反向漏斗恢复：已最小化窗口从 Dock 图标展开回来；播不了（无缓存/动画关/正播别的动画）
+    // 时返回 false，调用方回退到 Launcher::ActivateWindow() 普通瞬间恢复。
+    bool RestoreHwndFromDockWithGenie(HWND hwnd);
     void TriggerMinimizeTrailForHwnd(HWND hwnd);
     void TriggerMinimizeTrailForSlot(size_t slotIndex, HWND hwnd);
 

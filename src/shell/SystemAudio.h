@@ -48,11 +48,13 @@ public:
     static bool SetSystemDarkTheme(bool dark);
 
     // 锁屏、睡眠、注销、重启与关机
-    static void LockScreen();
-    static void SleepSystem();
-    static void SignOutUser();
-    static void RestartSystem();
-    static void ShutdownSystem();
+    // 补丁：原来全是 void 且忽略返回值，点了没反应也查不到原因；
+    // 现在返回是否成功，失败时在 Log 里写明 GetLastError() 错误码（见 PATCH_NOTES.md 电源一节）。
+    static bool LockScreen();
+    static bool SleepSystem();
+    static bool SignOutUser();
+    static bool RestartSystem();
+    static bool ShutdownSystem();
 
     // CPU 与内存实时占用采样（按需调用，平时不耗 CPU）
     SystemMetrics SampleMetrics();

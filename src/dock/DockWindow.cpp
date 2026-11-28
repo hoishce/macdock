@@ -7,6 +7,7 @@
 #include "render/LiquidGlass.h"
 #include "resource.h"
 #include "shell/Launcher.h"
+#include "shell/MirrorLauncher.h"
 #include "shell/SystemAudio.h"
 #include "shell/SystemControl.h"
 #include "ui/MacAppIcons.h"
@@ -77,6 +78,9 @@ constexpr int kGlobalCmdSpotlight = 2016;
 constexpr int kGlobalCmdTrafficLights = 2017;
 constexpr int kGlobalCmdDesktopIcons = 2018;
 constexpr int kGlobalCmdRestoreRightMods = 2019;
+constexpr int kGlobalCmdMirrorAndroid = 2020;   // 手机镜像：安卓（scrcpy 外挂引擎）
+constexpr int kGlobalCmdMirrorIPhone = 2021;    // 手机镜像：iPhone（UxPlay 外挂引擎，Wi-Fi AirPlay）
+constexpr int kGlobalCmdMirrorStop = 2022;      // 手机镜像：停止当前镜像子进程
 
 float ComputeContainerThicknessDip(const DockConfig& cfg) {
     const float maxIcon = cfg.iconSize * cfg.magnification;
@@ -135,6 +139,7 @@ bool WidgetsChanged(const std::vector<WidgetConfig>& a, const std::vector<Widget
 }  // namespace
 
 DockWindow::~DockWindow() {
+    MirrorLauncher::StopMirrors();  // 补丁：退出时清理镜像子进程（scrcpy / uxplay）。
     m_notificationFeed.ConfigureNativeToastSuppression(false, nullptr, 0);
     m_trafficLights.Shutdown();
     m_hotkeys.ConfigureStageSwitcher(false, L"alt+tab");
@@ -467,6 +472,9 @@ void DockWindow::HandleDeviceLost() {
     m_comp.SetRenderingDevice(m_gfx);
     m_plate.Redraw();
     m_effects.RebuildResources(m_dpiScale, m_theme);
+    // 漏斗的绘制表面与 GPU 快照位图现在跨动画复用，设备丢失后必须丢弃重建，
+    // 否则 RenderFrame 会往已失效的表面上画。
+    m_genie.InvalidateGpuResources();
     m_tooltip.RebuildResources(m_dpiScale, m_theme, m_plate.HostBackdrop(), m_plate.BackdropSupported());
     m_launchpad.InvalidateGpuIcons();
     m_musicTitleFmt = nullptr;
@@ -1568,6 +1576,16 @@ void DockWindow::MinimizeHwndToDockWithGenie(HWND hwnd) {
     }
 }
 
+bool DockWindow::RestoreHwndFromDockWithGenie(HWND hwnd) {
+    if (!m_config.enableMinimizeAnim || !hwnd || !IsWindow(hwnd) || !IsIconic(hwnd)) return false;
+    if (m_genie.IsAnimating()) return false;
+    int dstX = 0;
+    int dstY = 0;
+    GetDockTargetScreenPointForHwnd(hwnd, dstX, dstY);
+    // 缓存缺失时 RestoreWindowWithGenie 返回 false，调用方回退普通恢复。
+    return m_genie.RestoreWindowWithGenie(hwnd, dstX, dstY, m_monitor);
+}
+
 void DockWindow::TriggerMinimizeTrailForSlot(size_t slotIndex, HWND hwnd) {
     if (!m_config.enableMinimizeAnim || slotIndex >= m_items.size() || slotIndex >= m_layout.items.size())
         return;
@@ -2656,6 +2674,10 @@ void DockWindow::ShowGlobalContextMenu(int anchorScreenX, int anchorScreenY) {
         {kGlobalCmdDesktopIcons, L"显示桌面图标", true, SystemControl::AreDesktopIconsVisible(), false, false},
         {kGlobalCmdMenuBar, L"顶部 macOS 菜单栏", true, m_config.menuBarEnabled, false, false},
         ContextMenuItem::Separator(),
+        {kGlobalCmdMirrorAndroid, L"手机镜像：安卓 (scrcpy)", true, false, false, false},
+        {kGlobalCmdMirrorIPhone, L"手机镜像：iPhone (AirPlay)", true, false, false, false},
+        {kGlobalCmdMirrorStop, L"停止手机镜像", true, false, false, false},
+        ContextMenuItem::Separator(),
         {kGlobalCmdTaskbarKeep, L"任务栏：恢复并保留原生任务栏", true, mode == TaskbarMode::Keep, false, false},
         {kGlobalCmdTaskbarAppBar, L"任务栏：避让工作区 (AppBar)", true, mode == TaskbarMode::AppBar, false,
          false},
@@ -2744,6 +2766,17 @@ void DockWindow::ShowGlobalContextMenu(int anchorScreenX, int anchorScreenY) {
                 CheckOcclusion();
                 m_settings.SyncConfig(m_config);
                 Wake();
+                break;
+            case kGlobalCmdMirrorAndroid:
+                // 引擎没装时 Launch* 返回 false 且只写日志（见 MirrorLauncher.h），
+                // 菜单上不会有任何反应——先按 BUILD.md 把引擎放到位再点。
+                MirrorLauncher::LaunchAndroidMirror(m_config);
+                break;
+            case kGlobalCmdMirrorIPhone:
+                MirrorLauncher::LaunchIPhoneMirror(m_config);
+                break;
+            case kGlobalCmdMirrorStop:
+                MirrorLauncher::StopMirrors();
                 break;
             case kGlobalCmdReload:
                 ReloadConfig(DockConfig::LoadOrCreateDefault());
@@ -3084,6 +3117,9 @@ bool DockWindow::Step(float dt) {
     bool shiftChanged = false;
     const bool allowJumpSpring = m_layoutStructureChanged;
     m_layoutStructureChanged = false;
+    // 卡顿根因 6（已修）：下面第二遍 Compute 之前只在 shiftX 真的变了时才重算。
+    // 旧条件是 `shiftChanged || n > 0`，n>0 几乎永远成立，等于每帧白算两遍布局。
+    bool shiftXChanged = false;
     for (size_t i = 0; i < n && i < m_layout.items.size(); ++i) {
         auto& item = *m_items[i];
         const float newBase = m_layout.items[i].baseX;
@@ -3097,11 +3133,13 @@ bool DockWindow::Step(float dt) {
         item.prevLayoutX = newBase;
         item.hasPrevLayoutX = true;
 
+        const float shiftBefore = item.shiftX.value;
         animating |= item.shiftX.Step(dt, shiftParams, 0.05f);
+        if (std::fabs(item.shiftX.value - shiftBefore) > 0.001f) shiftXChanged = true;
         inputs[i].shiftX = item.shiftX.value;
     }
 
-    if (shiftChanged || n > 0) {
+    if (shiftChanged || shiftXChanged) {
         m_layout = DockLayout::Compute(inputs, m_containerDipW, m_containerDipH, m_config, gapSlot, gapWidth);
     }
 
@@ -3535,7 +3573,10 @@ LRESULT DockWindow::HandleInputMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                                               m_theme, m_dpiScale);
                         }
                     } else if (item.kind == DockSlotKind::Minimized) {
-                        Launcher::ActivateWindow(item.minimizedHwnd);
+                        // 反向漏斗：从 Dock 图标展开回完整窗口；播不了时回退普通瞬间恢复。
+                        if (!RestoreHwndFromDockWithGenie(item.minimizedHwnd)) {
+                            Launcher::ActivateWindow(item.minimizedHwnd);
+                        }
                     } else if (!item.windows.empty()) {
                         std::vector<HWND> hwnds;
                         for (const auto& w : item.windows) {
@@ -3552,6 +3593,10 @@ LRESULT DockWindow::HandleInputMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                             if (!m_genie.MinimizeWindowWithGenie(hwnds[0], dstX, dstY, m_monitor)) {
                                 Launcher::MinimizeWindow(hwnds[0]);
                             }
+                        } else if (hwnds.size() == 1 && IsIconic(hwnds[0]) &&
+                                   RestoreHwndFromDockWithGenie(hwnds[0])) {
+                            // 单个已最小化窗口：反向漏斗正在播，真窗口在动画结束时恢复，
+                            // 这里不再调 ActivateOrToggleApp（否则窗口会瞬间弹回来盖住动画）。
                         } else if (HWND minimized = Launcher::ActivateOrToggleApp(hwnds)) {
                             TriggerMinimizeTrailForSlot(static_cast<size_t>(hit), minimized);
                         }

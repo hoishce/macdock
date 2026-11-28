@@ -1,5 +1,6 @@
 #include "pch.h"
 
+#include "core/Log.h"
 #include "core/MathUtil.h"
 #include "shell/SystemAudio.h"
 
@@ -47,6 +48,36 @@ std::wstring FormatMinutesChinese(int mins) {
     else if (h > 0) swprintf_s(buf, L"%d 小时", h);
     else swprintf_s(buf, L"%d 分钟", m);
     return buf;
+}
+
+// 电源补丁：SetSuspendState / ExitWindowsEx 按微软文档要求调用进程持有
+// SE_SHUTDOWN_NAME 特权。管理员账户默认持有但处于禁用状态，可以打开；
+// 标准用户账户的令牌里根本没有该特权，打开会失败——此时如实返回 false
+// 并记日志，不静默吞掉，调用方/用户才能对上号排查。
+// 注意：AdjustTokenPrivileges 即使部分失败也可能返回 TRUE，要用
+// GetLastError() == ERROR_NOT_ALL_ASSIGNED 来判断。
+bool EnableShutdownPrivilege() {
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &token)) {
+        LOG(L"Power: OpenProcessToken failed (%lu)", GetLastError());
+        return false;
+    }
+    TOKEN_PRIVILEGES tp{};
+    tp.PrivilegeCount = 1;
+    if (!LookupPrivilegeValueW(nullptr, SE_SHUTDOWN_NAME, &tp.Privileges[0].Luid)) {
+        LOG(L"Power: LookupPrivilegeValue(SE_SHUTDOWN_NAME) failed (%lu)", GetLastError());
+        CloseHandle(token);
+        return false;
+    }
+    tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+    const BOOL ok = AdjustTokenPrivileges(token, FALSE, &tp, sizeof(tp), nullptr, nullptr);
+    const DWORD err = GetLastError();
+    CloseHandle(token);
+    if (!ok || err == ERROR_NOT_ALL_ASSIGNED) {
+        LOG(L"Power: AdjustTokenPrivileges(SE_SHUTDOWN_NAME) failed (%lu)", err);
+        return false;
+    }
+    return true;
 }
 
 }  // namespace
@@ -216,24 +247,80 @@ bool SystemAudio::SetSystemDarkTheme(bool dark) {
     return true;
 }
 
-void SystemAudio::LockScreen() {
-    LockWorkStation();
+bool SystemAudio::LockScreen() {
+    const BOOL ok = LockWorkStation();
+    if (!ok) {
+        // 常见原因：当前会话没有交互式桌面（如锁屏界面/远程会话里重复锁定），
+        // 或有程序正在独占输入。错误码见日志。
+        LOG(L"Power: LockWorkStation failed (%lu)", GetLastError());
+    }
+    return ok != FALSE;
 }
 
-void SystemAudio::SleepSystem() {
-    SetSuspendState(FALSE, FALSE, FALSE);
+bool SystemAudio::SleepSystem() {
+    // 睡眠失败已确认的根因（2026-11-27，用户实测：只有睡眠报错，关机正常；
+    // 报错框原文「无法执行「睡眠」操作。原因：不支持该请求。（错误码 50）」，
+    // 错误码 50 = ERROR_NOT_SUPPORTED）：
+    // SetSuspendState() 是老式 S1–S3 睡眠调用。现代待机（Modern Standby，
+    // S0 Low Power Idle）笔记本上 S1/S2/S3 根本不可用，只有 S0，所以
+    // SetSuspendState 直接返回 FALSE + ERROR_NOT_SUPPORTED。
+    // 这不是权限问题（权限不足会是错误码 1314 ERROR_PRIVILEGE_NOT_HELD）。
+    // 开始菜单的“睡眠”能用，是因为 Windows 走自己的电源按钮路径进 S0，
+    // 不走 SetSuspendState。
+    // 睡眠修复 v2：
+    // 1) 先按老路试：开 SE_SHUTDOWN_NAME 特权再调 SetSuspendState；
+    // 2) 若失败且错误码是 ERROR_NOT_SUPPORTED (50)，走现代待机兜底：
+    //    SendMessage(HWND_BROADCAST, WM_SYSCOMMAND, SC_MONITORPOWER, 2)
+    //    关显示器，触发 S0 低功耗待机（微软文档记载的现代待机模拟做法）。
+    //    这是 best-effort：需要正常的用户会话与显示器访问（MacDock 本来就有），
+    //    效果是进 S0 待机而非 S3，唤醒方式与原生睡眠一致（按电源键/动鼠标）。
+    // 3) 其它错误码仍按老路返回 false + 记日志，不静默吞掉。
+    // 注意：不要把睡眠改成 shutdown.exe /h，那是休眠（hibernate）不是睡眠，
+    // 行为不一样，绝不用作兜底。
+    EnableShutdownPrivilege();
+    const BOOL ok = SetSuspendState(FALSE, FALSE, FALSE);
+    if (ok) return true;
+
+    const DWORD err = GetLastError();
+    if (err != ERROR_NOT_SUPPORTED) {
+        // 其它失败原因（特权不足、驱动/设备阻止、组策略禁止等）按原样记日志。
+        LOG(L"Power: SetSuspendState(sleep) failed (%lu)", err);
+        return false;
+    }
+
+    // 现代待机兜底：S1–S3 不可用（错误码 50），关显示器触发 S0 待机。
+    LOG(L"Power: SetSuspendState not supported (50), falling back to SC_MONITORPOWER (Modern Standby)");
+    const LRESULT r = SendMessage(HWND_BROADCAST, WM_SYSCOMMAND, SC_MONITORPOWER, (LPARAM)2);
+    (void)r;  // 广播返回值不代表成败；成败以实际是否进待机为准，见 PATCH_NOTES.md 验证步骤。
+    return true;
 }
 
-void SystemAudio::SignOutUser() {
-    ExitWindowsEx(EWX_LOGOFF, 0);
+bool SystemAudio::SignOutUser() {
+    EnableShutdownPrivilege();
+    const BOOL ok = ExitWindowsEx(EWX_LOGOFF, 0);
+    if (!ok) {
+        // 注销失败常见原因：有程序阻止注销（未保存文档等），或特权不足。
+        LOG(L"Power: ExitWindowsEx(LOGOFF) failed (%lu)", GetLastError());
+    }
+    return ok != FALSE;
 }
 
-void SystemAudio::RestartSystem() {
-    ShellExecuteW(nullptr, L"open", L"shutdown.exe", L"/r /t 0", nullptr, SW_HIDE);
+bool SystemAudio::RestartSystem() {
+    // shutdown.exe 自己会在进程内开 SE_SHUTDOWN_NAME，所以这里不另开特权；
+    // 返回值只覆盖“shutdown.exe 本身起不来”（路径/权限问题）。
+    // 若 shutdown.exe 已启动、但 Windows 拒绝执行（如已有挂起的关机计划、
+    // 组策略禁止），拒绝信息由 shutdown.exe/Windows 自己弹出，不经过这里。
+    const HINSTANCE r = ShellExecuteW(nullptr, L"open", L"shutdown.exe", L"/r /t 0", nullptr, SW_HIDE);
+    const bool ok = reinterpret_cast<INT_PTR>(r) > 32;
+    if (!ok) LOG(L"Power: shutdown.exe /r failed (%lu)", GetLastError());
+    return ok;
 }
 
-void SystemAudio::ShutdownSystem() {
-    ShellExecuteW(nullptr, L"open", L"shutdown.exe", L"/s /t 0", nullptr, SW_HIDE);
+bool SystemAudio::ShutdownSystem() {
+    const HINSTANCE r = ShellExecuteW(nullptr, L"open", L"shutdown.exe", L"/s /t 0", nullptr, SW_HIDE);
+    const bool ok = reinterpret_cast<INT_PTR>(r) > 32;
+    if (!ok) LOG(L"Power: shutdown.exe /s failed (%lu)", GetLastError());
+    return ok;
 }
 
 SystemMetrics SystemAudio::SampleMetrics() {
